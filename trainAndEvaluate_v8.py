@@ -67,6 +67,10 @@ def parser():
     parser.add_argument('--heatmap_warmup_epochs', type=float, default=2.0,
                         help='heatmap loss weight ramps linearly from 0 to --heatmap_weight over these epochs')
     parser.add_argument('--heatmap_sigma', type=float, default=2.0, help='Gaussian sigma of the target, in 128x128 cells')
+    parser.add_argument('--select', choices=['dice', 'dice_pck'], default='dice',
+                        help="checkpoint selection for best_finetuned_v8.pth: 'dice' = mean val Dice "
+                             "(v6/v7 rule); 'dice_pck' = mean(Dice Hemo, Dice SurgBlood, PCK-5 fusion). "
+                             "With 'dice_pck' the Dice-only best is also kept as best_dice_finetuned_v8.pth")
     parser.add_argument('--point_gate', choices=['off', 'on'], default='off',
                         help="off = v7 (interruttore punto->maschera spento); "
                              "on = esperimento di controllo 'v6 + 20 epoche' (interruttore acceso, come v1-v6)")
@@ -216,7 +220,8 @@ def train(Network):
             "overlap": 7,
             "clip_augmentation": not args.no_augment,
             "balanced_sampling": args.balance,
-            "selection_metric": "mean(Dice Hemo_Cholec val, Dice SurgBlood val)",
+            "selection_metric": ("mean(Dice Hemo_Cholec val, Dice SurgBlood val, PCK5 fusion SurgBlood val)"
+                                 if args.select == 'dice_pck' else "mean(Dice Hemo_Cholec val, Dice SurgBlood val)"),
             "point_gates_mask": args.point_gate == 'on',
         }
     )
@@ -254,7 +259,8 @@ def train(Network):
     print(f"Point-existence gate on the blood mask: {'ON' if gate_on else 'OFF (come v7)'} | click alla maschera: MLP")
     # The gate option is not in the state_dict: store it next to the checkpoints
     save_model_config(args.save_path, point_gates_mask=gate_on, init_ckpt=args.init_ckpt,
-                      version='v8', heatmap_sigma=args.heatmap_sigma, heatmap_weight=args.heatmap_weight)
+                      version='v8_baseline' if args.encoder_lr > 0 else 'v8',
+                      heatmap_sigma=args.heatmap_sigma, heatmap_weight=args.heatmap_weight, select=args.select)
 
     group_names, param_groups, group_base_lrs = build_param_groups(net, args)
     optimizer = optim.AdamW(param_groups, betas=(0.9, 0.999), weight_decay=0.1)
@@ -262,6 +268,7 @@ def train(Network):
     sw = SummaryWriter(args.save_path)
     global_step = 0
     best_score = 0.0
+    best_dice_score = 0.0
 
     for epoch in range(args.max_epochs):
         net.train(True)
@@ -359,7 +366,9 @@ def train(Network):
         max_videos = 2 if args.debug_steps else 0
         res_hemo = evaluate(net, val_loaders['hemo'], with_points=False, max_videos=max_videos)
         res_surg = evaluate(net, val_loaders['surg'], with_points=True, max_videos=max_videos)
-        score = 0.5 * (res_hemo['Dice_blood'] + res_surg['Dice_blood'])
+        dice_score = 0.5 * (res_hemo['Dice_blood'] + res_surg['Dice_blood'])
+        pck_score = (res_hemo['Dice_blood'] + res_surg['Dice_blood'] + res_surg['PCK5_fuse']) / 3
+        score = pck_score if args.select == 'dice_pck' else dice_score
 
         print("evaluate_epoch---------------:", epoch + 1)
         print(f"Hemo_Cholec val -> IoU: {res_hemo['IoU_blood']:.4f} | Dice: {res_hemo['Dice_blood']:.4f}")
@@ -369,7 +378,13 @@ def train(Network):
               f"[heatmap PCK2/5/10: {res_surg['PCK2_heat']:.4f}/{res_surg['PCK5_heat']:.4f}/{res_surg['PCK10_heat']:.4f}] | "
               f"[fusione PCK2/5/10: {res_surg['PCK2_fuse']:.4f}/{res_surg['PCK5_fuse']:.4f}/{res_surg['PCK10_fuse']:.4f}] | "
               f"FP su frame senza sangue: {res_surg['empty_fp_rate']:.3f} ({res_surg['empty_frames']} frame)")
-        print(f"Selection score (media Dice): {score:.4f}")
+        print(f"Score media Dice: {dice_score:.4f} | Score Dice+PCK5 fusione: {pck_score:.4f} | "
+              f"selezione: {args.select}")
+
+        if args.select == 'dice_pck' and dice_score > best_dice_score:
+            best_dice_score = dice_score
+            torch.save(net.state_dict(), os.path.join(args.save_path, 'best_dice_finetuned_v8.pth'))
+            print(f"(best solo-Dice aggiornato: best_dice_finetuned_v8.pth, score {best_dice_score:.4f})")
 
         if score > best_score:
             best_score = score
@@ -382,7 +397,8 @@ def train(Network):
         torch.save(net.state_dict(), last_file)
         print(f"Checkpoint aggiornato salvato in: {last_file}")
 
-        val_log = {"epoch": epoch + 1, "val/score": score, "val/best_score": best_score}
+        val_log = {"epoch": epoch + 1, "val/score": score, "val/best_score": best_score,
+                   "val/score_dice": dice_score, "val/score_dice_pck": pck_score}
         val_log.update({f"val_hemo/{k}": v for k, v in res_hemo.items()})
         val_log.update({f"val_surg/{k}": v for k, v in res_surg.items()})
         run.log(val_log, step=global_step)
