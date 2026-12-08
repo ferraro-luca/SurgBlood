@@ -58,7 +58,9 @@ def apply_model_config(net, ckpt_path, point_gate='auto', soft_gate='auto'):
 
 class SAM2_Video_baseline(nn.Module):
 
-    def __init__(self, point_gates_mask=True, model_cfg="sam2_hiera_b+.yaml"):
+    def __init__(self, point_gates_mask=True, model_cfg="sam2_hiera_b+.yaml", levjepa=None):
+        """levjepa: None (v1-v8, DINO) or a dict of LeVJEPAPointFusion kwargs (v9:
+        weights, img_size, window, stride, amp), normally read from model_config.json."""
         super(SAM2_Video_baseline, self).__init__()
 
         # # #sam2_hiera_large
@@ -83,6 +85,11 @@ class SAM2_Video_baseline(nn.Module):
         #video net 
         self.predictor = build_sam2_video_predictor(self.model_cfg, self.sam2_checkpoint , device="cuda")
         self.predictor.point_gates_mask = point_gates_mask
+
+        # v9: frozen LeVJEPA video encoder + gated fusion on the point branch
+        if levjepa:
+            from sam2.modeling.levjepa_point import LeVJEPAPointFusion
+            self.predictor.levjepa_fusion = LeVJEPAPointFusion(**levjepa)
 
         # for n, p in self.sam2image.named_parameters():
         #     p.requires_grad = False
@@ -121,6 +128,10 @@ class SAM2_Video_baseline(nn.Module):
 
 
     def forward(self, images ):
+
+        # v9: LeVJEPA tokens of the whole clip (frozen, causal), used frame by frame in track_step
+        if self.predictor.levjepa_fusion is not None:
+            self.predictor.levjepa_tokens = self.predictor.levjepa_fusion.encode_video(images)
 
         inference_state = self.predictor.train_init_state(images)#inital the state  for every batch of images
 

@@ -8,7 +8,7 @@ next to the checkpoint, exactly as in Evaluate2/Evaluate3, so v1-v8 and DINO che
 run as they were evaluated. The click to the mask decoder always comes from the MLP.
 
 Point readout (--readout):
-  auto    -> 'fusion' for v8 checkpoints (official readout), 'mlp' otherwise
+  auto    -> 'fusion' if the heatmap was trained (v8, v9: official readout), 'mlp' otherwise
   mlp     -> MLP coordinates (original BlooDet)
   heatmap -> peak of the point heatmap (v8 only)
   fusion  -> confidence-weighted MLP + heatmap (v8 only)
@@ -94,9 +94,10 @@ def main():
     model_cfg = cfg.get('model_cfg', 'sam2_hiera_b+.yaml')
     readout = args.readout
     if readout == 'auto':
-        readout = 'fusion' if str(cfg.get('version', '')).startswith('v8') else 'mlp'
+        # fusion for checkpoints whose heatmap was trained (v8, v9, ...), mlp otherwise
+        readout = 'fusion' if 'heatmap_weight' in cfg else 'mlp'
 
-    net = network(model_cfg=model_cfg)
+    net = network(model_cfg=model_cfg, levjepa=cfg.get('levjepa'))  # v9: LeVJEPA if configured
     net.load_state_dict(torch.load(args.weights))
     apply_model_config(net, args.weights, args.point_gate)
     net.predictor.click_source = 'mlp'

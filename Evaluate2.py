@@ -83,7 +83,8 @@ def train(Network,testpath):
     # Architettura dal model_config.json (default Hiera-B+ per v1-v7)
     model_cfg = load_model_config(path).get('model_cfg', 'sam2_hiera_b+.yaml')
     print(f"Model config: {model_cfg}")
-    net = Network(model_cfg=model_cfg)
+    # v9: LeVJEPA fusion on the point branch if the config has it (None for v1-v8, DINO)
+    net = Network(model_cfg=model_cfg, levjepa=load_model_config(path).get('levjepa'))
     print(f"Checkpoint: {path}")
     net.load_state_dict(torch.load(path))
     apply_model_config(net, path, args.point_gate, args.soft_gate)
@@ -114,6 +115,12 @@ def train(Network,testpath):
     n_pred_nopoint = 0    # frame in cui lo score dice "nessun punto" (= click tolto se soft gate ON)
     pck_extra = {'heatmap': [0, 0, 0], 'fusione': [0, 0, 0]}  # v8: PCK2/5/10 delle altre letture del punto
     has_heatmap = None
+    # v9: point tracking between consecutive annotated frames (pixels at 512):
+    #   err  = || (p_t - p_t-1) - (g_t - g_t-1) ||   displacement error (lower = better tracking)
+    #   jump = || p_t - p_t-1 ||                      how much the predicted point moves
+    track = {k: {'err': 0.0, 'jump': 0.0} for k in ('MLP', 'heatmap', 'fusione')}
+    track_pairs = 0
+    track_gt_motion = 0.0
 
     with torch.no_grad():
         for step, sample in enumerate(testloader):
@@ -132,6 +139,7 @@ def train(Network,testpath):
             points = points.squeeze(0).cpu()
 
             frame_length_total+=frame_length
+            prev_pts = None  # v9 tracking: points of the previous frame (reset per video)
 
             for i in range(frame_length):
                 # mask
@@ -173,6 +181,8 @@ def train(Network,testpath):
                 # Calculate TP
                 point_exist_TP += (existed_pred == existed_label.cpu().numpy()).all()
 
+                if not existed_label:
+                    prev_pts = None
                 if existed_label:
                     point_exist_total += 1
 
@@ -196,10 +206,25 @@ def train(Network,testpath):
                     if has_heatmap:
                         heat_pt, peak = decode_heatmap(hm.unsqueeze(0))
                         mlp_pt = pre_point.float().view(1, 2)
+                        cur_pts = {'MLP': point_pre.float().cpu().view(2)}
                         for name, pt in (('heatmap', heat_pt), ('fusione', fuse_points(mlp_pt, heat_pt, peak))):
                             d = torch.sqrt(torch.sum((point_gt.cpu().view(1, 2) - pt.cpu() * 512) ** 2, dim=-1)).item()
                             for j, th in enumerate((0.02, 0.05, 0.10)):
                                 pck_extra[name][j] += int(d < 512 * th)
+                            cur_pts[name] = (pt.cpu() * 512).view(2)
+                    else:
+                        cur_pts = {'MLP': point_pre.float().cpu().view(2)}
+                    # v9: tracking between this frame and the previous one (both annotated)
+                    gt_now = point_gt.float().cpu().view(2)
+                    if prev_pts is not None:
+                        dg = gt_now - prev_pts['gt']
+                        track_pairs += 1
+                        track_gt_motion += dg.norm().item()
+                        for k, p in cur_pts.items():
+                            dp = p - prev_pts[k]
+                            track[k]['err'] += (dp - dg).norm().item()
+                            track[k]['jump'] += dp.norm().item()
+                    prev_pts = {'gt': gt_now, **cur_pts}
 
     # Calculate metrics
     precision_exist = point_exist_TP / frame_length_total
@@ -222,6 +247,13 @@ def train(Network,testpath):
         print("PCK2/5/10  MLP      : " + " / ".join(f"{100 * v:.2f}" for v in (MPCK20, MPCK5, MPCK10)))
         for name, c in pck_extra.items():
             print(f"PCK2/5/10  {name:9s}: " + " / ".join(f"{100 * v / point_exist_total:.2f}" for v in c))
+    if track_pairs:
+        print(f"Tracking ({track_pairs} coppie di frame consecutivi con punto; "
+              f"spostamento medio del punto vero {track_gt_motion / track_pairs:.1f} px)")
+        for k, v in track.items():
+            if k == 'MLP' or has_heatmap:
+                print(f"Tracking  {k:9s}: errore di spostamento {v['err'] / track_pairs:.1f} px | "
+                      f"salto medio del punto {v['jump'] / track_pairs:.1f} px")
     print(f"Frame senza sangue: {empty_frames} | con falso positivo: {empty_frames_fp} "
           f"({100 * empty_frames_fp / max(empty_frames, 1):.1f}%)")
     def _blood(m):
@@ -251,6 +283,20 @@ def train(Network,testpath):
         "test/mDice": mdice,
         "test/total_frames": frame_length_total,
     }
+    # point metrics (PCK of the three readings, tracking)
+    metrics_to_log.update({"test/PCK2": MPCK20, "test/PCK5": MPCK5, "test/PCK10": MPCK10,
+                           "test/precision_exist": float(precision_exist)})
+    if has_heatmap:
+        for name, c in pck_extra.items():
+            key = 'heatmap' if name == 'heatmap' else 'fusion'
+            for th, v in zip((2, 5, 10), c):
+                metrics_to_log[f"test/PCK{th}_{key}"] = v / point_exist_total
+    if track_pairs:
+        for k, v in track.items():
+            if k == 'MLP' or has_heatmap:
+                key = {'MLP': 'mlp', 'heatmap': 'heatmap', 'fusione': 'fusion'}[k]
+                metrics_to_log[f"test/track_err_px_{key}"] = v['err'] / track_pairs
+                metrics_to_log[f"test/track_jump_px_{key}"] = v['jump'] / track_pairs
     run.log(metrics_to_log)
     run.summary.update(metrics_to_log)
     run.finish()

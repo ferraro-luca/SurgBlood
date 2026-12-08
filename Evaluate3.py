@@ -91,7 +91,8 @@ def train(Network, testpath):
     # Architettura dal model_config.json (default Hiera-B+ per v1-v7)
     model_cfg = load_model_config(args.snapshot).get('model_cfg', 'sam2_hiera_b+.yaml')
     print(f"Model config: {model_cfg}")
-    net = Network(model_cfg=model_cfg)
+    # v9: LeVJEPA fusion on the point branch if the config has it (None for v1-v8, DINO)
+    net = Network(model_cfg=model_cfg, levjepa=load_model_config(args.snapshot).get('levjepa'))
     net.load_state_dict(torch.load(args.snapshot))
     apply_model_config(net, args.snapshot, args.point_gate, args.soft_gate)
     if args.click_source == 'oracle':
