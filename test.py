@@ -18,14 +18,12 @@ Outputs in --save_path:
   videos-point/<video>/<frame>.txt         "x y" normalised to [0, 1] (selected readout)
   videos-exited-score/<video>/<frame>.txt  sigmoid of the point-existence score
   videos-overlay/<video>/<frame>.jpg       (--overlay) frame + mask + points
-  videos-heatmap/<video>/<frame>.jpg       (--save_heatmap, v8) point heatmap
-  videos-mp4/<video>.mp4                   (--video) the overlays as a video
 
 Example:
   python3 models/blood_det/test.py \
       --weights /work/.../Hemo_Cholec_SurgBlood_finetune_v8_baseline/best_dice_finetuned_v8.pth \
       --data_path /work/.../03_processed/SurgBlood_test/ \
-      --save_path /work/.../04_results/inference_v8_baseline_SurgBlood --overlay --video
+      --save_path /work/.../04_results/inference_v8_baseline_SurgBlood --overlay
 """
 import argparse
 import os
@@ -61,9 +59,6 @@ def parse_args():
                    help='auto = from model_config.json (v7/v8: off)')
     p.add_argument('--threshold', type=float, default=0.5, help='mask threshold for the overlay')
     p.add_argument('--overlay', action='store_true', help='save frame + mask + points images')
-    p.add_argument('--save_heatmap', action='store_true', help='save the point heatmap (v8)')
-    p.add_argument('--video', action='store_true', help='also write one mp4 per video (implies --overlay)')
-    p.add_argument('--fps', type=int, default=10)
     p.add_argument('--videos', nargs='*', default=None, help='only these video names (default: all)')
     return p.parse_args()
 
@@ -91,8 +86,9 @@ def draw_overlay(frame_bgr, prob, point, exist_p, gt_point, readout, threshold):
 @torch.no_grad()
 def main():
     args = parse_args()
-    if args.video:
-        args.overlay = True
+    # pwcnet/run.py parses sys.argv with getopt when the network is built: hide our arguments
+    # (e.g. a trailing flag without value would crash it with "option requires argument")
+    sys.argv = sys.argv[:1]
 
     cfg = load_model_config(args.weights)
     model_cfg = cfg.get('model_cfg', 'sam2_hiera_b+.yaml')
@@ -128,12 +124,9 @@ def main():
                 for k in ('videos-mask', 'videos-point', 'videos-exited-score')}
         if args.overlay:
             dirs['videos-overlay'] = os.path.join(args.save_path, 'videos-overlay', video_name)
-        if args.save_heatmap:
-            dirs['videos-heatmap'] = os.path.join(args.save_path, 'videos-heatmap', video_name)
         for d in dirs.values():
             os.makedirs(d, exist_ok=True)
 
-        writer = None
         for i, frame_name in enumerate(frame_names):
             out = video_segments[i][1]
 
@@ -163,13 +156,6 @@ def main():
             with open(os.path.join(dirs['videos-exited-score'], frame_name + '.txt'), 'w') as f:
                 f.write(f"{exist_p:.6f}")
 
-            if args.save_heatmap and hm is not None:
-                h = torch.sigmoid(hm.float().view(1, 1, *hm.shape[-2:]) - 4.6)
-                h = F.interpolate(h, size=(SIZE, SIZE), mode='bilinear', align_corners=False)[0, 0]
-                h = (h / h.max().clamp(min=1e-6)).cpu().numpy()
-                cv2.imwrite(os.path.join(dirs['videos-heatmap'], frame_name + '.jpg'),
-                            cv2.applyColorMap(np.round(h * 255).astype(np.uint8), cv2.COLORMAP_JET))
-
             if args.overlay:
                 frame = cv2.imread(os.path.join(image_root, video_name, frame_name + '.jpg'))
                 frame = cv2.resize(frame, (SIZE, SIZE))
@@ -178,14 +164,6 @@ def main():
                 vis = draw_overlay(frame, prob, (int(x * SIZE), int(y * SIZE)), exist_p, gt_xy,
                                    readout, args.threshold)
                 cv2.imwrite(os.path.join(dirs['videos-overlay'], frame_name + '.jpg'), vis)
-                if args.video:
-                    if writer is None:
-                        os.makedirs(os.path.join(args.save_path, 'videos-mp4'), exist_ok=True)
-                        writer = cv2.VideoWriter(os.path.join(args.save_path, 'videos-mp4', video_name + '.mp4'),
-                                                 cv2.VideoWriter_fourcc(*'mp4v'), args.fps, (SIZE, SIZE))
-                    writer.write(vis)
-        if writer is not None:
-            writer.release()
         del video_segments
         torch.cuda.empty_cache()
 
