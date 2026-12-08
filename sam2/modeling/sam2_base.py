@@ -214,6 +214,12 @@ class SAM2Base(torch.nn.Module):
         self._cur_frame_idx = None
         self._last_point_heatmap = None
 
+        # v9: optional LeVJEPA fusion on the point branch (sam2/modeling/levjepa_point.py).
+        # None = v1-v8 behaviour. Set by SAM2_Video_baseline(levjepa=...); levjepa_tokens is
+        # the per-frame LeVJEPA output of the current clip, computed once per forward.
+        self.levjepa_fusion = None
+        self.levjepa_tokens = None
+
         self._build_sam_heads()
         self.add_all_frames_to_correct_as_cond = add_all_frames_to_correct_as_cond
         self.max_cond_frames_in_attn = max_cond_frames_in_attn
@@ -1154,6 +1160,12 @@ class SAM2Base(torch.nn.Module):
                 assert point_inputs is not None and mask_inputs is None
                 mask_inputs = prev_sam_mask_logits
             multimask_output = self._use_multimask(is_init_cond_frame, point_inputs)
+
+            # v9: add LeVJEPA motion features to the POINT branch only (the mask branch keeps
+            # pix_feat_with_mem; the fusion returns a new tensor, never modifies it in place)
+            if self.levjepa_fusion is not None and self.levjepa_tokens is not None:
+                point_pix_feat_with_mem = self.levjepa_fusion(
+                    point_pix_feat_with_mem, self.levjepa_tokens[frame_idx])
 
             self._cur_frame_idx = frame_idx  # v8: used by click_source='oracle'
             sam_outputs = self._forward_sam_heads(
