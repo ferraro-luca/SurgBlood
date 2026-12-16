@@ -6,13 +6,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tensorboardX import SummaryWriter
 import torch.optim as optim
-import wandb
-import numpy as np
 # import SAM2_Video_baseline as network
 from sam2_video_baseline import SAM2_Video_baseline as network
 
 from datasetVideoTrain import CholeBPTrain
-from datasetVideoTest import CholeBPTest
+from datasetVideoTest  import CholeBPTest
 
 from metrics.maskIouFloder import SegmentationMetric
 
@@ -20,8 +18,8 @@ from metrics.maskIouFloder import SegmentationMetric
 def parser():
     parser = argparse.ArgumentParser()
     parser.add_argument('--batch_size', default=1, type=int)
-    parser.add_argument('--save_path', default="/work/cvcs2026/blood_overflow/04_results/rabbani_evaluate", type=str)
-    parser.add_argument('--data_path', default="/work/cvcs2026/blood_overflow/03_processed/rabbani/", type=str)
+    parser.add_argument('--save_path', default="/home/pjl307/ZZJ/CholeBleedingPoint/SAM2.1/save/mytest", type=str)
+    parser.add_argument('--data_path', default="/home/pjl307/ZZJ/CholeBleedingPoint/Cholec95-project/CholecBP95", type=str)
     parser.add_argument('--max_epochs', type=int, default=20, help='maximum epoch number to train')
     parser.add_argument('--base_lr', type=float, default=6e-5, help='segmentation network learning rate')
     parser.add_argument('--img_size', type=int, default=512, help='input patch size of network input')
@@ -29,19 +27,15 @@ def parser():
 
     parser.add_argument('--warmup', action='store_true', help='If activated, warp up the learning from a lower lr to the base_lr')
     parser.add_argument('--AdamW', action='store_true', help='If activated, use AdamW to finetune SAM model')
-    parser.add_argument('--snapshot', type=str, default='/work/cvcs2026/blood_overflow/weights/Hemo_Cholec_finetune_v3_encoder/best_finetuned_Hemo_Cholec.pth', help='path to the snapshot')
+    parser.add_argument('--snapshot', type=str, default=None, help='path to the snapshot')
 
-    parser.add_argument('--test_data_path', default="/work/cvcs2026/blood_overflow/03_processed/rabbani/", type=str)
-
-    # Nuovi argomenti per W&B
-    parser.add_argument('--run_name', type=str, default='rabbani_metrics_Finetuned_Hemo_Cholec_encoder_v3', help='Nome della run su W&B')
-    parser.add_argument('--model_variant', type=str, default='finetuned_Hemo_Cholec_v3', help='baseline o finetuned_hemoset')
+    parser.add_argument('--test_data_path', default="/home/pjl307/ZZJ/CholeBleedingPoint/Cholec95-project/CholecBP95",type=str)
 
     parser.parse_args()
     return parser.parse_args()
 
 
-"""
+
 def train(Network,testpath):
     args = parser()
     print(f"Processing {testpath}.............................................................")
@@ -54,7 +48,7 @@ def train(Network,testpath):
 
     net = Network()
 
-    path = '/work/cvcs2026/blood_overflow/weights/BlooDet-Pretrain'  # 替换为实际权重文件路径
+    path = '/home/pjl307/ZZJ/CholeBleedingPoint/Cholec95-project/BlooDet/save/mytest/model-17'  # 替换为实际权重文件路径
     net.load_state_dict(torch.load(path))
     net.eval()
     net.cuda()
@@ -153,113 +147,6 @@ def train(Network,testpath):
     print("MPCK2:", MPCK20)
     print("MPCK5:", MPCK5)
     print("MPCK10:", MPCK10)
-"""
-
-
-def train(Network, testpath):
-    args = parser()
-    print(f"Processing {testpath}.............................................................")
-
-    # Inizializzazione W&B (salva i file temporanei su /work per non sporcare la cartella del progetto)
-    run = wandb.init(
-        entity="mgualtieri01-unimore",
-        project="BlooDet",
-        name=args.run_name,
-        dir="/work/cvcs2026/blood_overflow/temp_wandb",  # Directory temporanea per i file W&B
-        job_type="evaluation",
-        tags=["evaluation", "rabbani", args.model_variant, testpath],
-        config={
-            "checkpoint": args.snapshot,
-            "dataset": "rabbani",
-            "split": testpath,
-            "model_variant": args.model_variant,
-            "img_size": args.img_size,
-            "threshold": 0.5,
-        }
-    )
-
-    test_dataset = CholeBPTest(args.test_data_path, mode=testpath)
-    testloader = DataLoader(test_dataset, batch_size=1, shuffle=False, num_workers=0)
-
-    net = Network()
-
-    path = args.snapshot
-    net.load_state_dict(torch.load(path))
-    net.eval()
-    net.cuda()
-
-    #############################test############################################
-    ignore_labels = [255]
-    metric = SegmentationMetric(2)
-
-    frame_length_total = 0
-
-    with torch.no_grad():
-        for step, sample in enumerate(testloader):
-            # Estrazione esclusiva di immagini, maschere e metadati (punti ignorati)
-            images = sample['images']
-            masks = sample['masks']
-            video_name_dict = sample['video_meta_dict']
-            frame_names = sample['frame_names']
-            
-            images = images.cuda()
-            images = images.view(-1, 3, 512, 512)
-            shape = (512, 512)
-            frame_length = images.size(0)
-            
-            # Inferenza del modello
-            video_segments = net(images)
-
-            video_name = video_name_dict['filename_or_obj'][0]
-            masks = masks.squeeze(0).cpu()
-
-            frame_length_total += frame_length
-
-            for i in range(frame_length):
-                # Estrazione maschera predetta
-                current_pred_mask = video_segments[i][1]['mask_logits'].unsqueeze(1)
-                frame_name = frame_names[i][0]
-                
-                # Calcolo IoU e Dice
-                sam_pre = current_pred_mask
-                sam_pre = torch.sigmoid(sam_pre)
-
-                sam_gt = masks[i].cpu()
-                sam_pre = F.interpolate(sam_pre, size=shape, mode='bilinear', align_corners=False)
-                sam_pre = sam_pre.squeeze(1)
-
-                # Binarizzazione a soglia 0.5
-                sam_pre = (sam_pre > 0.5).int()
-                sam_gt = (sam_gt > 0.5).int()
-                
-                # Aggiunta al calcolatore di metriche
-                hist = metric.addBatch(sam_pre, sam_gt, ignore_labels)
-
-    # Stampa esclusiva delle metriche di segmentazione
-    iou_scores = metric.IntersectionOverUnion()
-    dice_scores = metric.DiceCoefficient()
-    print(f"IoU: {iou_scores}")
-    print(f"Dice: {dice_scores}")
-
-    # Log delle metriche su W&B
-    iou_arr = iou_scores.detach().cpu().numpy() if torch.is_tensor(iou_scores) else np.asarray(iou_scores)
-    dice_arr = dice_scores.detach().cpu().numpy() if torch.is_tensor(dice_scores) else np.asarray(dice_scores)
-
-    iou_blood = float(iou_arr[1]) if iou_arr.ndim > 0 and len(iou_arr) > 1 else float(iou_arr)
-    dice_blood = float(dice_arr[1]) if dice_arr.ndim > 0 and len(dice_arr) > 1 else float(dice_arr)
-    miou = float(iou_arr.mean())
-    mdice = float(dice_arr.mean())
-
-    metrics_to_log = {
-        "test/IoU_blood": iou_blood,
-        "test/Dice_blood": dice_blood,
-        "test/mIoU": miou,
-        "test/mDice": mdice,
-        "test/total_frames": frame_length_total,
-    }
-    run.log(metrics_to_log)
-    run.summary.update(metrics_to_log)
-    run.finish()
 
 
 if __name__ == '__main__':
