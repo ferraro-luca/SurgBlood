@@ -64,7 +64,6 @@ def convert_dinov3_checkpoint(sd: dict, embed_dim: int) -> dict:
 
 
 class DinoV3Trunk(nn.Module):
-    # build_sam._load_checkpoint must not load SAM 2 Hiera weights into this encoder
     skip_sam2_ckpt = True
 
     def __init__(
@@ -73,10 +72,10 @@ class DinoV3Trunk(nn.Module):
         model_name: str = "vit_base_patch16_dinov3_qkvb",
         img_size: int = 512,
         layer_indices: Sequence[int] = (3, 6, 11),
-        pyramid_dims: Sequence[int] = (192, 384, 768, 768),  # strides 4, 8, 16, 32
+        pyramid_dims: Sequence[int] = (192, 384, 768, 768),
     ):
         super().__init__()
-        import timm  # local import: only needed for this encoder
+        import timm
 
         self.vit = timm.create_model(
             model_name, pretrained=False, img_size=img_size, num_classes=0, num_reg_tokens=0
@@ -105,7 +104,6 @@ class DinoV3Trunk(nn.Module):
             "s16": nn.Sequential(nn.Conv2d(d, c16, 1), LayerNorm2d(c16)),
             "s32": nn.Sequential(nn.MaxPool2d(2), nn.Conv2d(c16, c32, 1), LayerNorm2d(c32)),
         })
-        # Hiera convention: coarse -> fine
         self.channel_list = [c32, c16, c8, c4]
 
     def _vit_features(self, x: torch.Tensor) -> List[torch.Tensor]:

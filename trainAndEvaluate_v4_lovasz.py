@@ -16,7 +16,6 @@ from datasetVideoTest import CholeBPTest
 from metrics.maskIouFloder import SegmentationMetric
 
 
-# Define focal loss
 def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear')
     mask = mask.float()
@@ -29,7 +28,6 @@ def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     return loss_focal.mean()
 
 
-# Define Dice Loss
 def dice_loss(logits, mask, smooth=1e-6):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear').float()
     logits = torch.sigmoid(logits)
@@ -39,7 +37,6 @@ def dice_loss(logits, mask, smooth=1e-6):
     return 1 - dice.mean()
 
 
-# Define Lovasz-Hinge Loss (ottimizzazione diretta della IoU)
 def _lovasz_grad(gt_sorted):
     p = len(gt_sorted)
     gts = gt_sorted.sum()
@@ -56,7 +53,6 @@ def lovasz_hinge_loss(logits, mask):
     labels = (mask > 0.5).float()
 
     losses = []
-    # Calcolo per singolo frame nella clip per stabilità anche sui frame vuoti
     for logit, label in zip(logits, labels):
         logit_flat = logit.view(-1)
         label_flat = label.view(-1)
@@ -131,16 +127,13 @@ def train(Network):
 
     net = Network()
 
-    # A. Carica i pesi originali
     pretrained_path = '/work/cvcs2026/blood_overflow/weights/BlooDet-Pretrain'
     net.load_state_dict(torch.load(pretrained_path))
     net.cuda()
 
-    # B. Congela l'intera rete
     for param in net.parameters():
         param.requires_grad = False
 
-    # C. Sblocca Decoder/Edge (LR pieno) + ultimi blocchi Encoder & Neck (LR ridotto)
     decoder_params = []
     encoder_params = []
 
@@ -155,7 +148,6 @@ def train(Network):
     ]
 
     for name, param in net.named_parameters():
-        # Sicurezza: la testa del punto di sanguinamento resta rigorosamente congelata
         if 'estimator' in name:
             continue
 
@@ -173,7 +165,6 @@ def train(Network):
 
     assert num_enc_params > 0, "ERRORE: Nessun parametro dell'encoder è stato sbloccato! Controlla i nomi dei layer."
 
-    # D. Passa all'ottimizzatore i due gruppi con Differential Learning Rate
     optimizer = optim.AdamW([
         {'params': decoder_params, 'lr': args.base_lr},
         {'params': encoder_params, 'lr': args.base_lr * args.encoder_lr_ratio}
@@ -187,7 +178,6 @@ def train(Network):
     for epoch in range(max_epoch):
         net.train(True)
 
-        # Scheduler piramidale applicato proporzionalmente a entrambi i gruppi
         lr_scale = 1 - abs((epoch + 1) / (args.max_epochs + 1) * 2 - 1)
         optimizer.param_groups[0]['lr'] = lr_scale * args.base_lr
         optimizer.param_groups[1]['lr'] = lr_scale * (args.base_lr * args.encoder_lr_ratio)
@@ -207,7 +197,6 @@ def train(Network):
 
             frame_length = images.size(0)
 
-            # Forward pass
             video_segments = net(images)
 
             pre_masks = []
@@ -232,18 +221,15 @@ def train(Network):
             mask = mask.squeeze(0).cuda()
             edge = edge.squeeze(0).cuda()
 
-            # Focal loss + Dice loss + Lovasz-Hinge loss per Maschera
             loss_focal = focal_loss(mask_pred, mask)
             loss_dice = dice_loss(mask_pred, mask)
             loss_lovasz = lovasz_hinge_loss(mask_pred, mask)
             lossmask = loss_focal + loss_dice + args.lovasz_weight * loss_lovasz
 
-            # Focal loss + Dice loss per Edge
             loss_focal_edge = focal_loss(edge_pred, edge)
             loss_dice_edge = dice_loss(edge_pred, edge)
             lossmask_edge = loss_focal_edge + loss_dice_edge
 
-            # Calcolo Loss dei punti (solo logging, non usate per backpropagation)
             existed_label = (points != 0).any(dim=1).float().cuda()
             lossExsited = F.binary_cross_entropy_with_logits(existed_score_logits, existed_label.unsqueeze(1))
 
@@ -252,7 +238,6 @@ def train(Network):
                 if not torch.all(points[i] == 0):
                     lossPoint += F.smooth_l1_loss(pre_point[i].unsqueeze(0), points[i].unsqueeze(0))
 
-            # Loss totale
             loss = lossmask + args.edge_weight * lossmask_edge
 
             if lossmask > 10 and epoch > 17:
@@ -265,7 +250,6 @@ def train(Network):
 
             global_step += 1
 
-            # Log TensorBoard
             sw.add_scalar('lr/decoder', optimizer.param_groups[0]['lr'], global_step=global_step)
             sw.add_scalar('lr/encoder', optimizer.param_groups[1]['lr'], global_step=global_step)
             sw.add_scalars('losses', {
@@ -275,7 +259,6 @@ def train(Network):
                 'edge_loss': lossmask_edge.item()
             }, global_step=global_step)
 
-            # Log Weights & Biases (Step di Training)
             run.log({
                 "train/total_loss": loss.item(),
                 "train/mask_loss": lossmask.item(),
@@ -293,7 +276,6 @@ def train(Network):
                     f'LR_dec={optimizer.param_groups[0]["lr"]:.2e}, LR_enc={optimizer.param_groups[1]["lr"]:.2e}'
                 )
 
-        ############################# Evaluate / Test ############################################
         net.eval()
         ignore_labels = [255]
         metric = SegmentationMetric(2)
@@ -388,7 +370,6 @@ def train(Network):
             run.save(save_file)
             print(f"\n*** Modello migliorato! Salvato in {save_file} (Dice Sangue: {best_dice:.4f}) ***\n")
 
-        # Salvataggio Garantito dell'ultima epoca (Last)
         last_file = os.path.join(args.save_path, 'last_finetuned_Hemo_Cholec.pth')
         torch.save(net.state_dict(), last_file)
         print(f"Checkpoint aggiornato salvato in: {last_file}")

@@ -32,7 +32,6 @@ def parser():
 
     parser.add_argument('--test_data_path', default="/work/cvcs2026/blood_overflow/03_processed/Hemo_Cholec_test/", type=str)
 
-    # Nuovi argomenti per W&B
     parser.add_argument('--run_name', type=str, default='Hemo_Cholec_metrics_Finetuned_Hemo_Cholec_v3_no_TTA', help='Nome della run su W&B')
     parser.add_argument('--model_variant', type=str, default='finetuned_Hemo_Cholec_v3', help='baseline o finetuned_Hemo_Cholec')
     parser.add_argument('--point_gate', choices=['auto', 'on', 'off'], default='auto',
@@ -92,10 +91,8 @@ def train(Network, testpath):
     test_dataset = CholeBPTest(args.test_data_path, mode=testpath)
     testloader = DataLoader(test_dataset, batch_size=1, shuffle=False, num_workers=0)
 
-    # Architettura dal model_config.json (default Hiera-B+ per v1-v7)
     model_cfg = load_model_config(args.snapshot).get('model_cfg', 'sam2_hiera_b+.yaml')
     print(f"Model config: {model_cfg}")
-    # v9: LeVJEPA fusion on the point branch if the config has it (None for v1-v8, DINO)
     net = Network(model_cfg=model_cfg, levjepa=load_model_config(args.snapshot).get('levjepa'))
     net.load_state_dict(torch.load(args.snapshot))
     apply_model_config(net, args.snapshot, args.point_gate, args.soft_gate)
@@ -110,7 +107,7 @@ def train(Network, testpath):
     metric = SegmentationMetric(2)
 
     frame_length_total = 0
-    rows = []  # --per_frame
+    rows = []
 
     with torch.no_grad():
         for step, sample in enumerate(testloader):
@@ -123,7 +120,6 @@ def train(Network, testpath):
             shape = (512, 512)
             frame_length = images.size(0)
 
-            # Forward pass singolo (nessuna TTA)
             video_segments = net(images)
 
             masks = masks.squeeze(0).cpu()
@@ -137,7 +133,6 @@ def train(Network, testpath):
                 sam_pre = F.interpolate(sam_pre, size=shape, mode='bilinear', align_corners=False)
                 sam_pre = sam_pre.squeeze(1)
 
-                # Binarizzazione a soglia 0.50
                 sam_pre = (sam_pre > threshold).int()
                 sam_gt = (sam_gt > 0.5).int()
                 metric.addBatch(sam_pre, sam_gt, ignore_labels)

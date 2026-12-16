@@ -33,7 +33,6 @@ from datasetVideoTest import CholeBPTest
 from metrics.maskIouFloder import SegmentationMetric
 
 
-# Define focal loss
 def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear')
     mask = mask.float()
@@ -46,7 +45,6 @@ def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     return loss_focal.mean()
 
 
-# Define Dice Loss
 def dice_loss(logits, mask, smooth=1e-6):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear').float()
     logits = torch.sigmoid(logits)
@@ -65,8 +63,6 @@ def parser():
     parser.add_argument('--unfreeze_blocks', type=int, default=0,
                         help='last N ViT blocks trained in phase 2 (0 = D1 frozen encoder, 3 = D2)')
     parser.add_argument('--vit_lr', type=float, default=2e-6, help='lr of the unfrozen ViT blocks')
-    # control experiment (publication): same recipe with the ORIGINAL SAM 2 Hiera-B+ encoder
-    # (model_cfg sam2_hiera_b+.yaml), i.e. an encoder never trained on SurgBlood, + a new random neck
     parser.add_argument('--reset_neck', action='store_true',
                         help='re-initialise the FPN neck at random (as the new DINOv3 neck in D1)')
     parser.add_argument('--version', type=str, default=None, help='version name in model_config.json')
@@ -111,11 +107,8 @@ def parser():
     return args
 
 
-# Bleeding-point branches (see sam2/modeling/sam2_base.py). 'estimator' (PWC-Net optical
-# flow) and the prompt encoders stay frozen.
 POINT_KEYS = ['sam_point_decoder', 'point_memory_attention', 'offset_x_proj', 'offset_y_proj']
 NECK_KEYS = ['image_encoder.trunk.pyramid', 'image_encoder.neck']
-# Leading dot avoids matching 'point_memory_attention'
 MEMORY_KEYS = ['.memory_attention.', '.memory_encoder.']
 
 
@@ -177,7 +170,7 @@ def build_param_groups(net, args, phase):
 def evaluate(net, loader, with_points, max_videos=0):
     metric = SegmentationMetric(2)
     frames = exist_tp = point_total = pck2 = pck5 = pck10 = 0
-    empty_frames = empty_fp = 0   # GT without blood / ... where the model still predicts blood
+    empty_frames = empty_fp = 0
 
     with torch.no_grad():
         for v_idx, sample in enumerate(loader):
@@ -259,15 +252,11 @@ def train(Network):
     print(f"Clip Hemo_Cholec: {len(hemo_train)} | Clip SurgBlood: {len(surg_train)} | Totale: {len(train_dataset)}")
 
     if args.balance:
-        # Optional: each dataset contributes ~50% of the clips seen in an epoch.
-        # Epoch length = 2 x Hemo_Cholec clips: each Hemo_Cholec clip is seen ~once per epoch
-        # (as in v5), plus the same number of randomly drawn SurgBlood clips.
         weights = [0.5 / len(hemo_train)] * len(hemo_train) + [0.5 / len(surg_train)] * len(surg_train)
         sampler = WeightedRandomSampler(weights, num_samples=2 * len(hemo_train), replacement=True)
         print(f"Campionamento bilanciato: {2 * len(hemo_train)} clip per epoca (50% Hemo_Cholec, 50% SurgBlood)")
         trainloader = DataLoader(train_dataset, batch_size=1, sampler=sampler, num_workers=4, pin_memory=True)
     else:
-        # Default: all training clips of both datasets, each once per epoch, shuffled together
         trainloader = DataLoader(train_dataset, batch_size=1, shuffle=True, num_workers=4, pin_memory=True)
 
     val_loaders = {
@@ -278,12 +267,11 @@ def train(Network):
     gate_on = (args.point_gate == 'on')
     net = Network(point_gates_mask=gate_on, model_cfg=args.model_cfg)
     init_sd = torch.load(args.init_ckpt, map_location='cpu')
-    init_sd = {k: v for k, v in init_sd.items() if '.image_encoder.' not in k}  # Hiera encoder: not used
+    init_sd = {k: v for k, v in init_sd.items() if '.image_encoder.' not in k}
     res = net.load_state_dict(init_sd, strict=False)
     bad_missing = [k for k in res.missing_keys if '.image_encoder.' not in k]
     assert not bad_missing and not res.unexpected_keys, (bad_missing[:5], res.unexpected_keys[:5])
     if args.reset_neck:
-        # same situation as the new DINOv3 neck of D1: random FPN neck, trained in the warm-up
         torch.manual_seed(0)
         neck = net.predictor.image_encoder.neck
         n_reset = 0
@@ -292,7 +280,6 @@ def train(Network):
                 m.reset_parameters(); n_reset += 1
         print(f"Neck re-inizializzato a caso ({n_reset} moduli)")
     if 'dino' not in args.model_cfg:
-        # control: the trunk must be the ORIGINAL SAM 2 Hiera (never trained on SurgBlood)
         sam = torch.load(net.sam2_checkpoint, map_location='cpu', weights_only=False)
         sam = sam.get('model', sam)
         own = net.predictor.state_dict()
@@ -302,7 +289,6 @@ def train(Network):
     net.cuda()
     print(f"Encoder: {args.model_cfg} | moduli non-encoder da: {args.init_ckpt}")
     print(f"Point-existence gate on the blood mask: {'ON (controllo v6 + 20 epoche)' if gate_on else 'OFF (v7)'}")
-    # The gate option is not in the state_dict: store it next to the checkpoints
     save_model_config(args.save_path, point_gates_mask=gate_on, init_ckpt=args.init_ckpt,
                       model_cfg=args.model_cfg, unfreeze_blocks=args.unfreeze_blocks,
                       warmup_epochs=args.warmup_epochs,
@@ -328,9 +314,8 @@ def train(Network):
             optimizer = optim.AdamW(param_groups, betas=(0.9, 0.999), weight_decay=0.1)
 
         if phase == 'warmup':
-            lr_scale = 1.0  # neck only, constant lr
+            lr_scale = 1.0
         else:
-            # Scheduler piramidale sulle epoche della fase 2, proporzionale per tutti i gruppi
             n_main = args.max_epochs - args.warmup_epochs
             e = epoch - args.warmup_epochs
             lr_scale = 1 - abs((e + 1) / (n_main + 1) * 2 - 1)
@@ -365,12 +350,10 @@ def train(Network):
             mask = mask.squeeze(0).float().cuda()
             edge = edge.squeeze(0).float().cuda()
 
-            # Maschera + edge: su tutte le clip (Focal + Dice, come v3/v5)
             lossmask = focal_loss(mask_pred, mask) + dice_loss(mask_pred, mask)
             lossmask_edge = focal_loss(edge_pred, edge) + dice_loss(edge_pred, edge)
             loss = lossmask + args.edge_weight * lossmask_edge
 
-            # Punto: solo sulle clip con punti annotati (SurgBlood)
             if point_labeled:
                 existed_label = (points != 0).any(dim=1).float()
                 loss_exist = F.binary_cross_entropy_with_logits(existed_score_logits, existed_label.unsqueeze(1))
@@ -407,7 +390,6 @@ def train(Network):
                       f'[{"SurgBlood" if point_labeled else "Hemo_Cholec"}] Total={loss.item():.4f}, '
                       f'Mask={lossmask.item():.4f}, Edge={lossmask_edge.item():.4f}{pt_str} | LR: {lr_str}')
 
-        ############################# Validation (both domains) #############################
         net.eval()
         max_videos = 2 if args.debug_steps else 0
         res_hemo = evaluate(net, val_loaders['hemo'], with_points=False, max_videos=max_videos)

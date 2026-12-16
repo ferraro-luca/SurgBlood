@@ -8,7 +8,6 @@ from tensorboardX import SummaryWriter
 import torch.optim as optim
 import wandb
 import numpy as np
-# import SAM2_Video_baseline as network
 from sam2_video_baseline import SAM2_Video_baseline as network
 from sam2_video_baseline import apply_model_config, load_model_config
 
@@ -27,7 +26,6 @@ def parser():
     parser.add_argument('--max_epochs', type=int, default=20, help='maximum epoch number to train')
     parser.add_argument('--base_lr', type=float, default=6e-5, help='segmentation network learning rate')
     parser.add_argument('--img_size', type=int, default=512, help='input patch size of network input')
-    # parser.add_argument('--img_size', type=int, default=128, help='input patch size of network input')
 
     parser.add_argument('--warmup', action='store_true', help='If activated, warp up the learning from a lower lr to the base_lr')
     parser.add_argument('--AdamW', action='store_true', help='If activated, use AdamW to finetune SAM model')
@@ -43,7 +41,6 @@ def parser():
                         help="on = nessun click al mask decoder quando lo score dice 'nessun punto'")
     parser.add_argument('--click_source', choices=['mlp', 'heatmap', 'fusion', 'oracle'], default='mlp',
                         help="v8: da dove arriva il click alla maschera (mlp = come sempre; oracle = punto vero, solo SurgBlood)")
-    # analisi (pubblicazione)
     parser.add_argument('--per_frame', action='store_true',
                         help="salva <save_path>/per_frame.csv (TP/FP/FN, errori del punto, tracking, porta LeVJEPA) per bootstrap e test appaiati")
     parser.add_argument('--levjepa_ablation', choices=['none', 'off', 'single', 'shuffle'], default='none',
@@ -54,18 +51,16 @@ def parser():
     return parser.parse_args()
 
 
-
 def train(Network,testpath):
     args = parser()
     print(f"Processing {testpath}.............................................................")
 
-    # Inizializzazione W&B (salva i file temporanei su /work per non sporcare la cartella del progetto)
     run = wandb.init(
         mode="disabled" if args.no_wandb else None,
         entity="mgualtieri01-unimore",
         project="BlooDet",
         name=args.run_name,
-        dir="/work/cvcs2026/blood_overflow/temp_wandb",  # Directory temporanea per i file W&B
+        dir="/work/cvcs2026/blood_overflow/temp_wandb",
         job_type="evaluation",
         tags=["evaluation", "SurgBlood", args.model_variant, testpath],
         config={
@@ -86,12 +81,9 @@ def train(Network,testpath):
     testloader = DataLoader(test_dataset, batch_size=1, shuffle=False, num_workers=0)
 
 
-    # Usa --snapshot se passato, altrimenti il checkpoint di default
     path = args.snapshot 
-    # Architettura dal model_config.json (default Hiera-B+ per v1-v7)
     model_cfg = load_model_config(path).get('model_cfg', 'sam2_hiera_b+.yaml')
     print(f"Model config: {model_cfg}")
-    # v9: LeVJEPA fusion on the point branch if the config has it (None for v1-v8, DINO)
     net = Network(model_cfg=model_cfg, levjepa=load_model_config(path).get('levjepa'))
     print(f"Checkpoint: {path}")
     net.load_state_dict(torch.load(path))
@@ -104,35 +96,31 @@ def train(Network,testpath):
     net.levjepa_ablation = args.levjepa_ablation
     if has_levjepa:
         print(f"LeVJEPA ablation: {args.levjepa_ablation}")
-    rows = []  # --per_frame
+    rows = []
     net.eval()
     net.cuda()
 
 
-    #############################test############################################
     net.eval()
     ignore_labels = [255]
     metric = SegmentationMetric(2)
 
     frame_length_total = 0
-    iou_list = []#iou
-    dice_list = []#dice
-    point_exist_TP = 0#count the TP point_exist score
-    point_exist_total = 0#calculate the MPCK if the point is existed
+    iou_list = []
+    dice_list = []
+    point_exist_TP = 0
+    point_exist_total = 0
     point_MPCK5_TP = 0
     point_MPCK10_TP = 0
     point_MPCK20_TP = 0
-    empty_frames = 0      # frame senza sangue nella GT
-    empty_frames_fp = 0   # ... in cui il modello predice comunque sangue (falso positivo)
-    metric_blood_point = SegmentationMetric(2)    # frame con sangue E punto annotato
-    metric_blood_nopoint = SegmentationMetric(2)  # frame con sangue ma SENZA punto
+    empty_frames = 0
+    empty_frames_fp = 0
+    metric_blood_point = SegmentationMetric(2)
+    metric_blood_nopoint = SegmentationMetric(2)
     n_blood_point = n_blood_nopoint = 0
-    n_pred_nopoint = 0    # frame in cui lo score dice "nessun punto" (= click tolto se soft gate ON)
-    pck_extra = {'heatmap': [0, 0, 0], 'fusione': [0, 0, 0]}  # v8: PCK2/5/10 delle altre letture del punto
+    n_pred_nopoint = 0
+    pck_extra = {'heatmap': [0, 0, 0], 'fusione': [0, 0, 0]}
     has_heatmap = None
-    # v9: point tracking between consecutive annotated frames (pixels at 512):
-    #   err  = || (p_t - p_t-1) - (g_t - g_t-1) ||   displacement error (lower = better tracking)
-    #   jump = || p_t - p_t-1 ||                      how much the predicted point moves
     track = {k: {'err': 0.0, 'jump': 0.0} for k in ('MLP', 'heatmap', 'fusione')}
     track_pairs = 0
     track_gt_motion = 0.0
@@ -146,7 +134,7 @@ def train(Network,testpath):
             shape = (512, 512)
             frame_length = images.size(0)
             if args.click_source == 'oracle':
-                net.predictor.oracle_points = points.squeeze(0).float()  # punto vero per frame
+                net.predictor.oracle_points = points.squeeze(0).float()
             if has_levjepa:
                 net.predictor.levjepa_log = {}
             video_segments = net(images)
@@ -157,13 +145,11 @@ def train(Network,testpath):
             points = points.squeeze(0).cpu()
 
             frame_length_total+=frame_length
-            prev_pts = None  # v9 tracking: points of the previous frame (reset per video)
+            prev_pts = None
 
             for i in range(frame_length):
-                # mask
                 current_pred_mask = video_segments[i][1]['mask_logits'].unsqueeze(1)
                 frame_name = frame_names[i][0]
-                # calculate iou
                 sam_pre = current_pred_mask
                 sam_pre = torch.sigmoid(sam_pre)
 
@@ -172,7 +158,7 @@ def train(Network,testpath):
                 sam_pre= sam_pre.squeeze(1)
 
 
-                sam_pre = (sam_pre > 0.5).float()#
+                sam_pre = (sam_pre > 0.5).float()
                 sam_gt = (sam_gt > 0.5).float()
 
                 sam_pre = (sam_pre > 0.5).int()
@@ -188,13 +174,9 @@ def train(Network,testpath):
                     empty_frames += 1
                     empty_frames_fp += int(sam_pre.sum() > 0)
 
-                # GT
                 existed_label = ( points[i][0] != 0 and points[i][1] != 0)
-                # point_exist_TP
                 exited_score_logits = video_segments[i][1]['object_score']
-                # Apply sigmoid and convert to numpy array
                 exited_score_logits = torch.sigmoid(exited_score_logits).cpu().numpy()
-                # >0.5 is 1, <0.5 is 0
                 existed_pred = (exited_score_logits > 0.5).astype(int)
                 n_pred_nopoint += int(not existed_pred.all())
                 row['has_point'] = int(bool(existed_label))
@@ -202,7 +184,7 @@ def train(Network,testpath):
                 if lj_log and i in lj_log:
                     row['gate_mean'] = lj_log[i]['gate'].mean().item()
                     row['ratio'] = lj_log[i]['ratio']
-                    if existed_label:  # gate in the 32x32 cell of the true point
+                    if existed_label:
                         g = lj_log[i]['gate']
                         cx = min(int(points[i][0] * g.shape[1]), g.shape[1] - 1)
                         cy = min(int(points[i][1] * g.shape[0]), g.shape[0] - 1)
@@ -212,7 +194,6 @@ def train(Network,testpath):
                         metric_blood_point.addBatch(sam_pre, sam_gt, ignore_labels); n_blood_point += 1
                     else:
                         metric_blood_nopoint.addBatch(sam_pre, sam_gt, ignore_labels); n_blood_nopoint += 1
-                # Calculate TP
                 point_exist_TP += (existed_pred == existed_label.cpu().numpy()).all()
 
                 if not existed_label:
@@ -220,12 +201,10 @@ def train(Network,testpath):
                 if existed_label:
                     point_exist_total += 1
 
-                    # point
                     pre_point = video_segments[i][1]['iou']
                     point_gt = points[i]*512
                     point_pre = pre_point*512
 
-                    # Calculate MPCK10_TP
                     distances = torch.sqrt(torch.sum((point_gt.cpu() - point_pre.cpu()) ** 2, dim=-1))
                     row['d_mlp'] = float(distances)
                     if distances < (512*0.05):
@@ -235,7 +214,6 @@ def train(Network,testpath):
                     if distances < (512*0.02):
                         point_MPCK20_TP += 1
 
-                    # v8: stesso PCK per la heatmap e per la fusione MLP+heatmap
                     hm = video_segments[i][1].get('point_heatmap')
                     has_heatmap = hm is not None
                     if has_heatmap:
@@ -250,7 +228,6 @@ def train(Network,testpath):
                             row['d_' + ('heat' if name == 'heatmap' else 'fus')] = d
                     else:
                         cur_pts = {'MLP': point_pre.float().cpu().view(2)}
-                    # v9: tracking between this frame and the previous one (both annotated)
                     gt_now = point_gt.float().cpu().view(2)
                     if prev_pts is not None:
                         dg = gt_now - prev_pts['gt']
@@ -286,7 +263,6 @@ def train(Network,testpath):
             print(f"LeVJEPA porta: media {np.mean(gm):.3f} | nella cella del punto vero {np.mean(gp) if gp else float('nan'):.3f} "
                   f"| ||g*P||/||F_h|| {np.mean(rt):.3f}")
 
-    # Calculate metrics
     precision_exist = point_exist_TP / frame_length_total
 
     print(point_exist_total)
@@ -327,7 +303,6 @@ def train(Network,testpath):
         print(f"Frame con sangue SENZA punto: {n_blood_nopoint} | Dice {d:.4f} | IoU {i:.4f}")
     print(f"Frame in cui lo score dice 'nessun punto': {n_pred_nopoint} / {frame_length_total}")
 
-    # Log delle metriche su W&B
     iou_arr = iou_scores.detach().cpu().numpy() if torch.is_tensor(iou_scores) else np.asarray(iou_scores)
     dice_arr = dice_scores.detach().cpu().numpy() if torch.is_tensor(dice_scores) else np.asarray(dice_scores)
 
@@ -343,7 +318,6 @@ def train(Network,testpath):
         "test/mDice": mdice,
         "test/total_frames": frame_length_total,
     }
-    # point metrics (PCK of the three readings, tracking)
     metrics_to_log.update({"test/PCK2": MPCK20, "test/PCK5": MPCK5, "test/PCK10": MPCK10,
                            "test/precision_exist": float(precision_exist)})
     if has_heatmap:
@@ -428,25 +402,9 @@ def train(Network,testpath):
 """
 
 if __name__ == '__main__':
-    # test_paths = [
-    #     "testHemoSet",
-    # ]
     test_paths = [
         "test",
     ]
-    # test_paths = [
-    #     "test751",
-    # ]
-    # test_paths = [
-    #     "NIPSRebuttalDataset",
-    # ]
-    # test_paths = [
-    #     "testGallbladder",
-    #     "testCysticTriangle",
-    #     "testVessel",
-    #     "testGallbladderBed",
-    # ]
 
-    # 遍历测试路径并执行训练或测试函数
     for test_path in test_paths:
-        train(network, testpath=test_path)  # 调用 train 函数
+        train(network, testpath=test_path)

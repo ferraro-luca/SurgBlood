@@ -38,7 +38,7 @@ def load_levjepa_vit(weights):
 
     vit = vt.vit_large(img_size=224, num_frames=16, tubelet_size=1, use_rope=True, attn_mode='block_causal')
     sd = {k[len('encoder.'):]: v for k, v in load_file(weights).items() if k.startswith('encoder.')}
-    if vit.pos_embed is None:  # RoPE: no absolute positional embedding
+    if vit.pos_embed is None:
         sd.pop('pos_embed', None)
     vit.load_state_dict(sd, strict=True)
     vit.eval()
@@ -56,7 +56,6 @@ class LeVJEPAPointFusion(nn.Module):
         assert 1 <= stride <= window
         self.img_size, self.window, self.stride, self.amp = img_size, window, stride, amp
         self.grid = img_size // 16
-        # frozen, not registered (see module docstring)
         object.__setattr__(self, '_vit', load_levjepa_vit(weights))
 
         self.norm = nn.LayerNorm(vit_dim)
@@ -66,8 +65,8 @@ class LeVJEPAPointFusion(nn.Module):
         nn.init.zeros_(self.refine.bias)
         self.gate = nn.Conv2d(2 * dim, 1, kernel_size=1)
         nn.init.zeros_(self.gate.weight)
-        nn.init.zeros_(self.gate.bias)  # gate = 0.5 everywhere at the start
-        self.last_gate = None           # [B, 1, H, W] of the last fused frame (diagnostics)
+        nn.init.zeros_(self.gate.bias)
+        self.last_gate = None
 
     @torch.no_grad()
     def encode_video(self, images):
@@ -89,20 +88,20 @@ class LeVJEPAPointFusion(nn.Module):
         out = [None] * T
         for s in starts:
             e = min(s + self.window, T)
-            clip = x[s:e].permute(1, 0, 2, 3).unsqueeze(0)  # [1, 3, t, H, W]
+            clip = x[s:e].permute(1, 0, 2, 3).unsqueeze(0)
             with torch.autocast('cuda', dtype=torch.float16, enabled=self.amp and x.is_cuda):
-                tok = self._vit(clip)[0, 1:]  # drop [cls]; (t * g * g, D), frame-major
+                tok = self._vit(clip)[0, 1:]
             tok = tok.view(e - s, self.grid, self.grid, -1).permute(0, 3, 1, 2).half()
             for j in range(e - s):
-                if out[s + j] is None:  # earliest window = most past context
+                if out[s + j] is None:
                     out[s + j] = tok[j]
         return torch.stack(out)
 
     def forward(self, feat, tokens):
         """feat: [B, C, H, W] point-branch features; tokens: [1024, g, g] for this frame."""
         t = tokens.float().unsqueeze(0) if tokens.dim() == 3 else tokens.float()
-        t = self.norm(t.permute(0, 2, 3, 1))                  # [1, g, g, D]
-        p = self.proj(t).permute(0, 3, 1, 2)                   # [1, C, g, g]
+        t = self.norm(t.permute(0, 2, 3, 1))
+        p = self.proj(t).permute(0, 3, 1, 2)
         p = F.interpolate(p, size=feat.shape[-2:], mode='bilinear', align_corners=False)
         p = self.refine(p).to(feat.dtype)
         if p.shape[0] != feat.shape[0]:

@@ -1,3 +1,13 @@
+> **Fork used by [SurgPilot](https://github.com/ferraro-luca/SurgPilot)** for the cross-domain adaptation of BlooDet to Hemo_Cholec (HemoSet + CholecSeg8k). The original BlooDet README follows below.
+>
+> Added in this fork:
+> - `trainAndEvaluate_v2.py` … `trainAndEvaluate_v9.py`, `trainAndEvaluate_dino.py`: training scripts of our versions v2–v9 and of the DINOv3 encoder study (D1, D2, H0)
+> - `Evaluate2.py` (SurgBlood) and `Evaluate3.py` (Hemo_Cholec): evaluation with `--per_frame` dumps, point readouts (MLP / heatmap / fusion) and inference-time ablations
+> - `sam2/modeling/point_heatmap.py`: heatmap supervision and fusion readout of the point decoder (v8)
+> - `sam2/modeling/levjepa_point.py`, `sam2/modeling/backbones/levjepa_vit.py`: LeVJEPA video features on the point branch (v9)
+> - `sam2/modeling/backbones/dinov3_trunk.py`, `sam2_configs/sam2_dinov3_b_surg.yaml`: DINOv3 encoder
+> - `seed_utils.py`: seeding and deterministic kernels
+
 <h1 align="center">Synergistic Bleeding Region and Point Detection in <br>
 Laparoscopic Surgical Videos [CVPR 2026]</h1>
 

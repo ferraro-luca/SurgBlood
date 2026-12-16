@@ -34,7 +34,6 @@ from sam2.modeling.point_heatmap import (gaussian_heatmap_target, heatmap_focal_
                                          decode_heatmap, fuse_points)
 
 
-# Define focal loss
 def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear')
     mask = mask.float()
@@ -47,7 +46,6 @@ def focal_loss(logits, mask, alpha=0.75, gamma=2.0):
     return loss_focal.mean()
 
 
-# Define Dice Loss
 def dice_loss(logits, mask, smooth=1e-6):
     mask = F.interpolate(mask, size=logits.size()[2:], mode='bilinear').float()
     logits = torch.sigmoid(logits)
@@ -107,11 +105,8 @@ def parser():
     return args
 
 
-# Bleeding-point branches (see sam2/modeling/sam2_base.py). 'estimator' (PWC-Net optical
-# flow) and the prompt encoders stay frozen.
 POINT_KEYS = ['sam_point_decoder', 'point_memory_attention', 'offset_x_proj', 'offset_y_proj']
 ENCODER_KEYS = ['image_encoder.neck'] + [f'image_encoder.trunk.blocks.{i}.' for i in range(18, 24)]
-# Leading dot avoids matching 'point_memory_attention'
 MEMORY_KEYS = ['.memory_attention.', '.memory_encoder.']
 
 
@@ -151,8 +146,8 @@ def build_param_groups(net, args):
 def evaluate(net, loader, with_points, max_videos=0):
     metric = SegmentationMetric(2)
     frames = exist_tp = point_total = 0
-    pck = {r: [0, 0, 0] for r in ('mlp', 'heat', 'fuse')}  # PCK2/5/10 counts per reading
-    empty_frames = empty_fp = 0   # GT without blood / ... where the model still predicts blood
+    pck = {r: [0, 0, 0] for r in ('mlp', 'heat', 'fuse')}
+    empty_frames = empty_fp = 0
 
     with torch.no_grad():
         for v_idx, sample in enumerate(loader):
@@ -239,15 +234,11 @@ def train(Network):
     print(f"Clip Hemo_Cholec: {len(hemo_train)} | Clip SurgBlood: {len(surg_train)} | Totale: {len(train_dataset)}")
 
     if args.balance:
-        # Optional: each dataset contributes ~50% of the clips seen in an epoch.
-        # Epoch length = 2 x Hemo_Cholec clips: each Hemo_Cholec clip is seen ~once per epoch
-        # (as in v5), plus the same number of randomly drawn SurgBlood clips.
         weights = [0.5 / len(hemo_train)] * len(hemo_train) + [0.5 / len(surg_train)] * len(surg_train)
         sampler = WeightedRandomSampler(weights, num_samples=2 * len(hemo_train), replacement=True)
         print(f"Campionamento bilanciato: {2 * len(hemo_train)} clip per epoca (50% Hemo_Cholec, 50% SurgBlood)")
         trainloader = DataLoader(train_dataset, batch_size=1, sampler=sampler, num_workers=4, pin_memory=True)
     else:
-        # Default: all training clips of both datasets, each once per epoch, shuffled together
         trainloader = DataLoader(train_dataset, batch_size=1, shuffle=True, num_workers=4, pin_memory=True)
 
     val_loaders = {
@@ -261,7 +252,6 @@ def train(Network):
     net.cuda()
     print(f"Pesi iniziali: {args.init_ckpt}")
     print(f"Point-existence gate on the blood mask: {'ON' if gate_on else 'OFF (come v7)'} | click alla maschera: MLP")
-    # The gate option is not in the state_dict: store it next to the checkpoints
     save_model_config(args.save_path, point_gates_mask=gate_on, init_ckpt=args.init_ckpt,
                       version='v8_baseline' if args.encoder_lr > 0 else 'v8',
                       heatmap_sigma=args.heatmap_sigma, heatmap_weight=args.heatmap_weight, select=args.select)
@@ -277,7 +267,6 @@ def train(Network):
     for epoch in range(args.max_epochs):
         net.train(True)
 
-        # Scheduler piramidale applicato proporzionalmente a tutti i gruppi
         lr_scale = 1 - abs((epoch + 1) / (args.max_epochs + 1) * 2 - 1)
         for group, group_lr in zip(optimizer.param_groups, group_base_lrs):
             group['lr'] = lr_scale * group_lr
@@ -311,12 +300,10 @@ def train(Network):
             mask = mask.squeeze(0).float().cuda()
             edge = edge.squeeze(0).float().cuda()
 
-            # Maschera + edge: su tutte le clip (Focal + Dice, come v3/v5)
             lossmask = focal_loss(mask_pred, mask) + dice_loss(mask_pred, mask)
             lossmask_edge = focal_loss(edge_pred, edge) + dice_loss(edge_pred, edge)
             loss = lossmask + args.edge_weight * lossmask_edge
 
-            # Punto: solo sulle clip con punti annotati (SurgBlood)
             if point_labeled:
                 existed_label = (points != 0).any(dim=1).float()
                 loss_exist = F.binary_cross_entropy_with_logits(existed_score_logits, existed_label.unsqueeze(1))
@@ -326,8 +313,7 @@ def train(Network):
                         loss_point = loss_point + F.smooth_l1_loss(pre_point[i].unsqueeze(0), points[i].unsqueeze(0))
                 loss = loss + args.exist_weight * loss_exist + args.point_weight * loss_point
 
-                # v8: heatmap of the bleeding point (Gaussian target; zeros where there is no point)
-                heat_pred = torch.stack(pre_heat, dim=0)                       # [T, 1, 128, 128]
+                heat_pred = torch.stack(pre_heat, dim=0)
                 heat_target = gaussian_heatmap_target(points, size=heat_pred.shape[-1], sigma=args.heatmap_sigma)
                 loss_heat = heatmap_focal_loss(heat_pred, heat_target)
                 ramp = 1.0 if args.heatmap_warmup_epochs <= 0 else \
@@ -365,7 +351,6 @@ def train(Network):
                       f'[{"SurgBlood" if point_labeled else "Hemo_Cholec"}] Total={loss.item():.4f}, '
                       f'Mask={lossmask.item():.4f}, Edge={lossmask_edge.item():.4f}{pt_str} | LR: {lr_str}')
 
-        ############################# Validation (both domains) #############################
         net.eval()
         max_videos = 2 if args.debug_steps else 0
         res_hemo = evaluate(net, val_loaders['hemo'], with_points=False, max_videos=max_videos)

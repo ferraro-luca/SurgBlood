@@ -21,7 +21,7 @@ is unchanged; it only matters for the fusion weight (peak probability).
 import torch
 import torch.nn.functional as F
 
-HEATMAP_LOGIT_BIAS = -4.6  # sigmoid(-4.6) ~ 0.01
+HEATMAP_LOGIT_BIAS = -4.6
 
 
 def gaussian_heatmap_target(points: torch.Tensor, size: int = 128, sigma: float = 2.0) -> torch.Tensor:
@@ -30,7 +30,6 @@ def gaussian_heatmap_target(points: torch.Tensor, size: int = 128, sigma: float 
     device = points.device
     ys = torch.arange(size, device=device, dtype=torch.float32).view(1, size, 1)
     xs = torch.arange(size, device=device, dtype=torch.float32).view(1, 1, size)
-    # Centre of the peak on the nearest cell, so that exactly one cell is 1.0
     cx = (points[:, 0] * size - 0.5).round().clamp(0, size - 1).view(n, 1, 1)
     cy = (points[:, 1] * size - 0.5).round().clamp(0, size - 1).view(n, 1, 1)
     g = torch.exp(-((xs - cx) ** 2 + (ys - cy) ** 2) / (2 * sigma ** 2))
@@ -61,7 +60,6 @@ def decode_heatmap(logits: torch.Tensor, window: int = 7):
     peak, idx = flat.max(dim=1)
     iy = (idx // w).float()
     ix = (idx % w).float()
-    # local soft-argmax around the peak
     r = window // 2
     offs = torch.arange(-r, r + 1, device=prob.device, dtype=torch.float32)
     k = offs.numel()
