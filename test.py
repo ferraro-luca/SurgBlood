@@ -38,7 +38,7 @@ from torch.utils.data import DataLoader
 from sam2_video_baseline import SAM2_Video_baseline as network
 from sam2_video_baseline import apply_model_config, load_model_config
 from datasetVideoTest import CholeBPTest
-from sam2.modeling.point_heatmap import decode_heatmap, fuse_points
+from sam2.modeling.point_heatmap import HEATMAP_LOGIT_BIAS, decode_heatmap, fuse_points
 
 sys.dont_write_bytecode = True
 
@@ -59,6 +59,8 @@ def parse_args():
                    help='auto = from model_config.json (v7/v8: off)')
     p.add_argument('--threshold', type=float, default=0.5, help='mask threshold for the overlay')
     p.add_argument('--overlay', action='store_true', help='save frame + mask + points images')
+    p.add_argument('--save_heatmap', action='store_true',
+                   help='also save the 128x128 point heatmap (png) and the MLP/heatmap/fusion points + peak')
     p.add_argument('--videos', nargs='*', default=None, help='only these video names (default: all)')
     return p.parse_args()
 
@@ -123,6 +125,9 @@ def main():
 
         dirs = {k: os.path.join(args.save_path, k, video_name)
                 for k in ('videos-mask', 'videos-point', 'videos-exited-score')}
+        if args.save_heatmap:
+            dirs['videos-heatmap'] = os.path.join(args.save_path, 'videos-heatmap', video_name)
+            dirs['videos-point-all'] = os.path.join(args.save_path, 'videos-point-all', video_name)
         if args.overlay:
             dirs['videos-overlay'] = os.path.join(args.save_path, 'videos-overlay', video_name)
         for d in dirs.values():
@@ -149,6 +154,15 @@ def main():
                 heat_pt, peak = decode_heatmap(hm.unsqueeze(0))
                 pt = heat_pt if readout == 'heatmap' else fuse_points(mlp_pt, heat_pt, peak)
             x, y = pt[0].cpu().tolist()
+            if args.save_heatmap and hm is not None:
+                hprob = torch.sigmoid(hm.float().view(hm.shape[-2], hm.shape[-1]) + HEATMAP_LOGIT_BIAS)
+                cv2.imwrite(os.path.join(dirs['videos-heatmap'], frame_name + '.png'),
+                            np.round(hprob.cpu().numpy() * 255).astype(np.uint8))
+                hp, pk = decode_heatmap(hm.unsqueeze(0))
+                fp = fuse_points(mlp_pt, hp, pk)
+                with open(os.path.join(dirs['videos-point-all'], frame_name + '.txt'), 'w') as f:
+                    f.write(' '.join(f"{v:.6f}" for v in (mlp_pt[0].tolist() + hp[0].tolist()
+                                                          + fp[0].tolist() + [float(pk[0])])) + '\n')
             with open(os.path.join(dirs['videos-point'], frame_name + '.txt'), 'w') as f:
                 f.write(f"{x} {y}\n")
 

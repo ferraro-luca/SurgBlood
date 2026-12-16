@@ -41,6 +41,9 @@ def parser():
                         help="on = nessun click al mask decoder quando lo score dice 'nessun punto'")
     parser.add_argument('--click_source', choices=['mlp', 'heatmap', 'fusion', 'oracle'], default='mlp',
                         help="v8: da dove arriva il click alla maschera (mlp = come sempre; oracle = punto vero, solo SurgBlood)")
+    parser.add_argument('--per_frame', action='store_true',
+                        help="salva <save_path>/per_frame.csv (TP/FP/FN per frame) per bootstrap e test appaiati")
+    parser.add_argument('--no_wandb', action='store_true', help="non crea la run W&B")
 
     return parser.parse_args()
 
@@ -65,6 +68,7 @@ def train(Network, testpath):
     print(f"Processing {testpath} | Threshold: {threshold}")
 
     run = wandb.init(
+        mode="disabled" if args.no_wandb else None,
         entity="mgualtieri01-unimore",
         project="BlooDet",
         name=args.run_name,
@@ -106,11 +110,14 @@ def train(Network, testpath):
     metric = SegmentationMetric(2)
 
     frame_length_total = 0
+    rows = []  # --per_frame
 
     with torch.no_grad():
         for step, sample in enumerate(testloader):
             images = sample['images'].cuda()
             masks = sample['masks']
+            video_name = sample['video_meta_dict']['filename_or_obj'][0]
+            frame_names = sample['frame_names']
 
             images = images.view(-1, 3, 512, 512)
             shape = (512, 512)
@@ -134,6 +141,21 @@ def train(Network, testpath):
                 sam_pre = (sam_pre > threshold).int()
                 sam_gt = (sam_gt > 0.5).int()
                 metric.addBatch(sam_pre, sam_gt, ignore_labels)
+                _p, _g = sam_pre.cpu(), sam_gt.cpu()
+                rows.append({'video': video_name, 'frame': frame_names[i][0],
+                             'tp': int((_p * _g).sum()), 'fp': int((_p * (1 - _g)).sum()),
+                             'fn': int(((1 - _p) * _g).sum()), 'gt_blood': int(_g.sum() > 0),
+                             'pred_blood': int(_p.sum() > 0)})
+
+    if args.per_frame:
+        import csv, os
+        os.makedirs(args.save_path, exist_ok=True)
+        out = os.path.join(args.save_path, 'per_frame.csv')
+        with open(out, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=['video', 'frame', 'tp', 'fp', 'fn', 'gt_blood', 'pred_blood'])
+            w.writeheader()
+            w.writerows(rows)
+        print(f"per_frame.csv salvato: {out} ({len(rows)} frame)")
 
     iou_blood, dice_blood, miou, mdice = extract_scores(metric)
     print(f"IoU: {metric.IntersectionOverUnion()}")

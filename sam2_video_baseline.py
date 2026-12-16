@@ -129,9 +129,27 @@ class SAM2_Video_baseline(nn.Module):
 
     def forward(self, images ):
 
-        # v9: LeVJEPA tokens of the whole clip (frozen, causal), used frame by frame in track_step
+        # v9: LeVJEPA tokens of the whole clip (frozen, causal), used frame by frame in track_step.
+        # self.levjepa_ablation (analysis only, set by Evaluate2 --levjepa_ablation):
+        #   'none'    normal behaviour
+        #   'off'     no LeVJEPA contribution (F = F_h): how much the model relies on it
+        #   'single'  each frame encoded alone (no past frames): appearance without motion
+        #   'shuffle' frames encoded in a random temporal order: wrong motion context
         if self.predictor.levjepa_fusion is not None:
-            self.predictor.levjepa_tokens = self.predictor.levjepa_fusion.encode_video(images)
+            mode = getattr(self, 'levjepa_ablation', 'none')
+            enc = self.predictor.levjepa_fusion.encode_video
+            T = images.shape[0]
+            if mode == 'off':
+                tokens = None
+            elif mode == 'single':
+                tokens = torch.cat([enc(images[t:t + 1]) for t in range(T)])
+            elif mode == 'shuffle':
+                perm = torch.randperm(T, generator=torch.Generator().manual_seed(0)).to(images.device)
+                tokens = enc(images[perm])[torch.argsort(perm)]
+            else:
+                assert mode == 'none', mode
+                tokens = enc(images)
+            self.predictor.levjepa_tokens = tokens
 
         inference_state = self.predictor.train_init_state(images)#inital the state  for every batch of images
 

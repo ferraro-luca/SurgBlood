@@ -1,6 +1,7 @@
 import os
 import datetime
 import argparse
+from seed_utils import seed_everything
 import sys
 import torch
 import torch.nn.functional as F
@@ -49,7 +50,11 @@ def parser():
     parser.add_argument('--AdamW', action='store_true', help='If activated, use AdamW to finetune SAM model')
     parser.add_argument('--snapshot', type=str, default=None, help='path to the snapshot')
     parser.add_argument('--test_data_path', default="/work/cvcs2026/blood_overflow/03_processed/Hemo_Cholec_splitted/", type=str)
-    return parser.parse_args()
+    parser.add_argument('--edge_weight', type=float, default=1.0, help='edge loss weight (v2: 1.0; v1 on CholecSeg8k: 0.5)')
+    parser.add_argument('--seed', type=int, default=None, help='fix all RNGs (None = unseeded, as in the original runs)')
+    args = parser.parse_args()
+    seed_everything(args.seed)
+    return args
 
 
 def train(Network):
@@ -75,7 +80,7 @@ def train(Network):
             "architecture": "BlooDet-SAM2",
             "dataset": "Hemo_Cholec_splitted",
             "trainable_modules": ["mask_decoder", "edge_generator"],
-            "loss_weights": {"mask": 1.0, "edge": 1.0},
+            "loss_weights": {"mask": 1.0, "edge": args.edge_weight}, "seed": args.seed,
             "optimizer": "AdamW"
         }
     )
@@ -179,7 +184,7 @@ def train(Network):
                 if not torch.all(points[i] == 0):
                     lossPoint += F.smooth_l1_loss(pre_point[i].unsqueeze(0), points[i].unsqueeze(0))
 
-            loss = lossmask + lossmask_edge
+            loss = lossmask + args.edge_weight * lossmask_edge
 
             if lossmask > 10 and epoch > 17:
                 print("lossmask:", lossmask)

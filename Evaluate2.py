@@ -43,6 +43,12 @@ def parser():
                         help="on = nessun click al mask decoder quando lo score dice 'nessun punto'")
     parser.add_argument('--click_source', choices=['mlp', 'heatmap', 'fusion', 'oracle'], default='mlp',
                         help="v8: da dove arriva il click alla maschera (mlp = come sempre; oracle = punto vero, solo SurgBlood)")
+    # analisi (pubblicazione)
+    parser.add_argument('--per_frame', action='store_true',
+                        help="salva <save_path>/per_frame.csv (TP/FP/FN, errori del punto, tracking, porta LeVJEPA) per bootstrap e test appaiati")
+    parser.add_argument('--levjepa_ablation', choices=['none', 'off', 'single', 'shuffle'], default='none',
+                        help="solo v9: off = niente LeVJEPA; single = ogni frame da solo (niente moto); shuffle = ordine temporale casuale")
+    parser.add_argument('--no_wandb', action='store_true', help="non crea la run W&B (risultati solo su log e per_frame.csv)")
 
     parser.parse_args()
     return parser.parse_args()
@@ -55,6 +61,7 @@ def train(Network,testpath):
 
     # Inizializzazione W&B (salva i file temporanei su /work per non sporcare la cartella del progetto)
     run = wandb.init(
+        mode="disabled" if args.no_wandb else None,
         entity="mgualtieri01-unimore",
         project="BlooDet",
         name=args.run_name,
@@ -71,6 +78,7 @@ def train(Network,testpath):
             "point_gate": args.point_gate,
             "soft_gate": args.soft_gate,
             "click_source": args.click_source,
+            "levjepa_ablation": args.levjepa_ablation,
         }
     )
 
@@ -90,6 +98,13 @@ def train(Network,testpath):
     apply_model_config(net, path, args.point_gate, args.soft_gate)
     net.predictor.click_source = args.click_source
     print(f"Click alla maschera da: {args.click_source}")
+    has_levjepa = net.predictor.levjepa_fusion is not None
+    if args.levjepa_ablation != 'none':
+        assert has_levjepa, "--levjepa_ablation richiede un checkpoint v9"
+    net.levjepa_ablation = args.levjepa_ablation
+    if has_levjepa:
+        print(f"LeVJEPA ablation: {args.levjepa_ablation}")
+    rows = []  # --per_frame
     net.eval()
     net.cuda()
 
@@ -132,7 +147,10 @@ def train(Network,testpath):
             frame_length = images.size(0)
             if args.click_source == 'oracle':
                 net.predictor.oracle_points = points.squeeze(0).float()  # punto vero per frame
+            if has_levjepa:
+                net.predictor.levjepa_log = {}
             video_segments = net(images)
+            lj_log = net.predictor.levjepa_log if has_levjepa else None
 
             video_name = video_name_dict['filename_or_obj'][0]
             masks = masks.squeeze(0).cpu()
@@ -160,6 +178,12 @@ def train(Network,testpath):
                 sam_pre = (sam_pre > 0.5).int()
                 sam_gt = (sam_gt > 0.5).int()
                 hist = metric.addBatch(sam_pre, sam_gt, ignore_labels)
+                _p, _g = sam_pre.cpu(), sam_gt.cpu()
+                row = {'video': video_name, 'frame': frame_name,
+                       'tp': int((_p * _g).sum()), 'fp': int((_p * (1 - _g)).sum()),
+                       'fn': int(((1 - _p) * _g).sum()), 'gt_blood': int(_g.sum() > 0),
+                       'pred_blood': int(_p.sum() > 0)}
+                rows.append(row)
                 if sam_gt.sum() == 0:
                     empty_frames += 1
                     empty_frames_fp += int(sam_pre.sum() > 0)
@@ -173,6 +197,16 @@ def train(Network,testpath):
                 # >0.5 is 1, <0.5 is 0
                 existed_pred = (exited_score_logits > 0.5).astype(int)
                 n_pred_nopoint += int(not existed_pred.all())
+                row['has_point'] = int(bool(existed_label))
+                row['exist_pred'] = int(existed_pred.all())
+                if lj_log and i in lj_log:
+                    row['gate_mean'] = lj_log[i]['gate'].mean().item()
+                    row['ratio'] = lj_log[i]['ratio']
+                    if existed_label:  # gate in the 32x32 cell of the true point
+                        g = lj_log[i]['gate']
+                        cx = min(int(points[i][0] * g.shape[1]), g.shape[1] - 1)
+                        cy = min(int(points[i][1] * g.shape[0]), g.shape[0] - 1)
+                        row['gate_pt'] = g[cy, cx].item()
                 if sam_gt.sum() > 0:
                     if existed_label:
                         metric_blood_point.addBatch(sam_pre, sam_gt, ignore_labels); n_blood_point += 1
@@ -193,6 +227,7 @@ def train(Network,testpath):
 
                     # Calculate MPCK10_TP
                     distances = torch.sqrt(torch.sum((point_gt.cpu() - point_pre.cpu()) ** 2, dim=-1))
+                    row['d_mlp'] = float(distances)
                     if distances < (512*0.05):
                         point_MPCK5_TP += 1
                     if distances < (512*0.1):
@@ -212,6 +247,7 @@ def train(Network,testpath):
                             for j, th in enumerate((0.02, 0.05, 0.10)):
                                 pck_extra[name][j] += int(d < 512 * th)
                             cur_pts[name] = (pt.cpu() * 512).view(2)
+                            row['d_' + ('heat' if name == 'heatmap' else 'fus')] = d
                     else:
                         cur_pts = {'MLP': point_pre.float().cpu().view(2)}
                     # v9: tracking between this frame and the previous one (both annotated)
@@ -220,11 +256,35 @@ def train(Network,testpath):
                         dg = gt_now - prev_pts['gt']
                         track_pairs += 1
                         track_gt_motion += dg.norm().item()
+                        row['gt_motion'] = dg.norm().item()
                         for k, p in cur_pts.items():
                             dp = p - prev_pts[k]
                             track[k]['err'] += (dp - dg).norm().item()
                             track[k]['jump'] += dp.norm().item()
+                            kk = {'MLP': 'mlp', 'heatmap': 'heat', 'fusione': 'fus'}[k]
+                            row['err_' + kk] = (dp - dg).norm().item()
+                            row['jump_' + kk] = dp.norm().item()
                     prev_pts = {'gt': gt_now, **cur_pts}
+
+    if args.per_frame:
+        import csv, os
+        os.makedirs(args.save_path, exist_ok=True)
+        cols = ['video', 'frame', 'tp', 'fp', 'fn', 'gt_blood', 'pred_blood', 'has_point', 'exist_pred',
+                'd_mlp', 'd_heat', 'd_fus', 'gt_motion', 'err_mlp', 'err_heat', 'err_fus',
+                'jump_mlp', 'jump_heat', 'jump_fus', 'gate_mean', 'gate_pt', 'ratio']
+        out = os.path.join(args.save_path, 'per_frame.csv')
+        with open(out, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        print(f"per_frame.csv salvato: {out} ({len(rows)} frame)")
+    if has_levjepa:
+        gm = [r['gate_mean'] for r in rows if 'gate_mean' in r]
+        gp = [r['gate_pt'] for r in rows if 'gate_pt' in r]
+        rt = [r['ratio'] for r in rows if 'ratio' in r]
+        if gm:
+            print(f"LeVJEPA porta: media {np.mean(gm):.3f} | nella cella del punto vero {np.mean(gp) if gp else float('nan'):.3f} "
+                  f"| ||g*P||/||F_h|| {np.mean(rt):.3f}")
 
     # Calculate metrics
     precision_exist = point_exist_TP / frame_length_total

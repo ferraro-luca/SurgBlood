@@ -18,6 +18,7 @@ Evaluate3.py rebuild the right architecture automatically.
 import os
 import datetime
 import argparse
+from seed_utils import seed_everything
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, ConcatDataset, WeightedRandomSampler
@@ -64,6 +65,11 @@ def parser():
     parser.add_argument('--unfreeze_blocks', type=int, default=0,
                         help='last N ViT blocks trained in phase 2 (0 = D1 frozen encoder, 3 = D2)')
     parser.add_argument('--vit_lr', type=float, default=2e-6, help='lr of the unfrozen ViT blocks')
+    # control experiment (publication): same recipe with the ORIGINAL SAM 2 Hiera-B+ encoder
+    # (model_cfg sam2_hiera_b+.yaml), i.e. an encoder never trained on SurgBlood, + a new random neck
+    parser.add_argument('--reset_neck', action='store_true',
+                        help='re-initialise the FPN neck at random (as the new DINOv3 neck in D1)')
+    parser.add_argument('--version', type=str, default=None, help='version name in model_config.json')
     parser.add_argument('--neck_lr', type=float, default=1e-4, help='lr of the new pyramid + FPN neck')
     parser.add_argument('--warmup_epochs', type=int, default=2,
                         help='phase 1: epochs where ONLY pyramid + neck are trained')
@@ -99,7 +105,10 @@ def parser():
     parser.add_argument('--warmup', action='store_true', help='(unused, kept for compatibility with training.sh)')
     parser.add_argument('--AdamW', action='store_true', help='(unused, kept for compatibility with training.sh)')
     parser.add_argument('--snapshot', type=str, default=None, help='(unused)')
-    return parser.parse_args()
+    parser.add_argument('--seed', type=int, default=None, help='fix all RNGs (None = unseeded, as in the original runs)')
+    args = parser.parse_args()
+    seed_everything(args.seed)
+    return args
 
 
 # Bleeding-point branches (see sam2/modeling/sam2_base.py). 'estimator' (PWC-Net optical
@@ -110,16 +119,25 @@ NECK_KEYS = ['image_encoder.trunk.pyramid', 'image_encoder.neck']
 MEMORY_KEYS = ['.memory_attention.', '.memory_encoder.']
 
 
-def vit_keys(n_blocks, depth=12):
-    return [f'image_encoder.trunk.vit.blocks.{i}.' for i in range(depth - n_blocks, depth)]
+def trunk_blocks(net):
+    """(prefix, blocks) of the encoder blocks: DINOv3 trunk.vit.blocks or Hiera trunk.blocks."""
+    trunk = net.predictor.image_encoder.trunk
+    if hasattr(trunk, 'vit'):
+        return 'image_encoder.trunk.vit.blocks', trunk.vit.blocks
+    return 'image_encoder.trunk.blocks', trunk.blocks
+
+
+def vit_keys(n_blocks, depth=12, prefix='image_encoder.trunk.vit.blocks'):
+    return [f'{prefix}.{i}.' for i in range(depth - n_blocks, depth)]
 
 
 def build_param_groups(net, args, phase):
     """phase 'warmup': only the new pyramid + neck. phase 'main': neck + heads (+ last ViT blocks)."""
     for param in net.parameters():
         param.requires_grad = False
-    depth = len(net.predictor.image_encoder.trunk.vit.blocks)
-    vkeys = vit_keys(args.unfreeze_blocks, depth) if args.unfreeze_blocks > 0 else []
+    prefix, blocks = trunk_blocks(net)
+    depth = len(blocks)
+    vkeys = vit_keys(args.unfreeze_blocks, depth, prefix) if args.unfreeze_blocks > 0 else []
 
     groups = {'neck': [], 'decoder': [], 'point': [], 'vit': [], 'memory': []}
     for name, param in net.named_parameters():
@@ -217,7 +235,9 @@ def train(Network):
         project="BlooDet",
         name=args.run_name,
         job_type="fine-tuning",
-        tags=["fine-tuning", "Hemo_Cholec", "SurgBlood", "joint", "point_branches", "point_gate_" + args.point_gate, "dinov3_surgenetxl", f"unfreeze_{args.unfreeze_blocks}"],
+        tags=["fine-tuning", "Hemo_Cholec", "SurgBlood", "joint", "point_branches", "point_gate_" + args.point_gate,
+              "dinov3_surgenetxl" if 'dino' in args.model_cfg else "hiera_sam2_original_control",
+              f"unfreeze_{args.unfreeze_blocks}"] + (["reset_neck"] if args.reset_neck else []),
         notes="DINOv3 SurgeNetXL encoder + BlooDet heads from BlooDet-Pretrain (v7-from-baseline recipe).",
         config=vars(args) | {
             "architecture": "BlooDet-SAM2",
@@ -262,6 +282,23 @@ def train(Network):
     res = net.load_state_dict(init_sd, strict=False)
     bad_missing = [k for k in res.missing_keys if '.image_encoder.' not in k]
     assert not bad_missing and not res.unexpected_keys, (bad_missing[:5], res.unexpected_keys[:5])
+    if args.reset_neck:
+        # same situation as the new DINOv3 neck of D1: random FPN neck, trained in the warm-up
+        torch.manual_seed(0)
+        neck = net.predictor.image_encoder.neck
+        n_reset = 0
+        for m in neck.modules():
+            if m is not neck and hasattr(m, 'reset_parameters'):
+                m.reset_parameters(); n_reset += 1
+        print(f"Neck re-inizializzato a caso ({n_reset} moduli)")
+    if 'dino' not in args.model_cfg:
+        # control: the trunk must be the ORIGINAL SAM 2 Hiera (never trained on SurgBlood)
+        sam = torch.load(net.sam2_checkpoint, map_location='cpu', weights_only=False)
+        sam = sam.get('model', sam)
+        own = net.predictor.state_dict()
+        same = all(torch.equal(own[k].cpu(), v) for k, v in sam.items() if k.startswith('image_encoder.trunk.'))
+        assert same, "il trunk Hiera non coincide con SAM 2 originale"
+        print("Trunk Hiera = SAM 2 originale (verificato), NON quello di BlooDet-Pretrain")
     net.cuda()
     print(f"Encoder: {args.model_cfg} | moduli non-encoder da: {args.init_ckpt}")
     print(f"Point-existence gate on the blood mask: {'ON (controllo v6 + 20 epoche)' if gate_on else 'OFF (v7)'}")
@@ -269,7 +306,8 @@ def train(Network):
     save_model_config(args.save_path, point_gates_mask=gate_on, init_ckpt=args.init_ckpt,
                       model_cfg=args.model_cfg, unfreeze_blocks=args.unfreeze_blocks,
                       warmup_epochs=args.warmup_epochs,
-                      version=f"dino_D{1 if args.unfreeze_blocks == 0 else 2}")
+                      reset_neck=args.reset_neck,
+                      version=args.version or f"dino_D{1 if args.unfreeze_blocks == 0 else 2}")
 
     assert args.max_epochs > args.warmup_epochs >= 0
     phase = 'warmup' if args.warmup_epochs > 0 else 'main'

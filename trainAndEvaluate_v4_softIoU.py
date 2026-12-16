@@ -1,6 +1,7 @@
 import os
 import datetime
 import argparse
+from seed_utils import seed_everything
 import sys
 import torch
 import torch.nn.functional as F
@@ -70,7 +71,10 @@ def parser():
     parser.add_argument('--AdamW', action='store_true', help='If activated, use AdamW to finetune SAM model')
     parser.add_argument('--snapshot', type=str, default=None, help='path to the snapshot')
     parser.add_argument('--test_data_path', default="/work/cvcs2026/blood_overflow/03_processed/Hemo_Cholec_splitted/", type=str)
-    return parser.parse_args()
+    parser.add_argument('--seed', type=int, default=None, help='fix all RNGs (None = unseeded, as in the original runs)')
+    args = parser.parse_args()
+    seed_everything(args.seed)
+    return args
 
 
 def train(Network):

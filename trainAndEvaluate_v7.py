@@ -17,6 +17,7 @@ and read automatically by Evaluate2.py / Evaluate3.py (apply_model_config).
 import os
 import datetime
 import argparse
+from seed_utils import seed_everything
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, ConcatDataset, WeightedRandomSampler
@@ -90,7 +91,10 @@ def parser():
     parser.add_argument('--warmup', action='store_true', help='(unused, kept for compatibility with training.sh)')
     parser.add_argument('--AdamW', action='store_true', help='(unused, kept for compatibility with training.sh)')
     parser.add_argument('--snapshot', type=str, default=None, help='(unused)')
-    return parser.parse_args()
+    parser.add_argument('--seed', type=int, default=None, help='fix all RNGs (None = unseeded, as in the original runs)')
+    args = parser.parse_args()
+    seed_everything(args.seed)
+    return args
 
 
 # Bleeding-point branches (see sam2/modeling/sam2_base.py). 'estimator' (PWC-Net optical

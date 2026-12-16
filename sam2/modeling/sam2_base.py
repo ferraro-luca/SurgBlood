@@ -219,6 +219,8 @@ class SAM2Base(torch.nn.Module):
         # the per-frame LeVJEPA output of the current clip, computed once per forward.
         self.levjepa_fusion = None
         self.levjepa_tokens = None
+        # analysis only: dict frame_idx -> {'gate': [32,32] map, 'ratio': ||g*P|| / ||F_h||}
+        self.levjepa_log = None
 
         self._build_sam_heads()
         self.add_all_frames_to_correct_as_cond = add_all_frames_to_correct_as_cond
@@ -1164,8 +1166,14 @@ class SAM2Base(torch.nn.Module):
             # v9: add LeVJEPA motion features to the POINT branch only (the mask branch keeps
             # pix_feat_with_mem; the fusion returns a new tensor, never modifies it in place)
             if self.levjepa_fusion is not None and self.levjepa_tokens is not None:
+                _f_h = point_pix_feat_with_mem
                 point_pix_feat_with_mem = self.levjepa_fusion(
                     point_pix_feat_with_mem, self.levjepa_tokens[frame_idx])
+                if self.levjepa_log is not None:
+                    self.levjepa_log[frame_idx] = {
+                        'gate': self.levjepa_fusion.last_gate[0, 0].float().cpu(),
+                        'ratio': ((point_pix_feat_with_mem - _f_h).float().norm()
+                                  / _f_h.float().norm().clamp_min(1e-12)).item()}
 
             self._cur_frame_idx = frame_idx  # v8: used by click_source='oracle'
             sam_outputs = self._forward_sam_heads(
